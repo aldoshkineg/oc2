@@ -20,6 +20,12 @@ Usage:
   ./oc --drop-container                             → same, but keep the
                                                      state (opencode login,
                                                      sessions)
+  ./oc stop                                         → stop the persistent
+                                                     container of the current
+                                                     project (its state profile)
+  ./oc stop --all                                   → stop every running
+                                                     opencode container
+                                                     (the make stop behavior)
   ./oc --help                                       → this help
 
 Own flags are recognized only BEFORE the first opencode argument; after it
@@ -31,7 +37,7 @@ the XDG layout (see README, "Workspaces and extra mounts"). Without a TTY the
 -it flag is not added.
 
 Projects — a single profiles.toml: looked up next to ./oc first, then in
-~/.config/oc/profiles.toml (tomllib → python >= 3.11; for tests:
+~/.config/oc2/profiles.toml (tomllib → python >= 3.11; for tests:
 OC_PROFILES=/path). Section = project:
   state      — state profile name (~/.local/share/oc2/profiles/<state>),
   paths      — project directories for cwd auto-detection (deepest match
@@ -76,6 +82,7 @@ STATE_ROOT_DEFAULT = "~/.local/share/oc2"
 STATE_NAME_DEFAULT = "oc"
 CONTAINER_PREFIX = "oc2"
 EXEC_ENTRYPOINT = ["opencode"]
+STOP_TIMEOUT = "10"  # podman stop grace period (make stop uses -t 10)
 
 # In-container XDG_* point to /data/* (see Dockerfile), so host XDG paths are
 # mirrored into the matching /data subdirectories.
@@ -200,18 +207,18 @@ def state_dir(state_name, migrate=True):
 
 
 def profiles_file():
-    """Lookup: OC_PROFILES (tests) → profiles.toml next to ./oc → ~/.config/oc."""
+    """Lookup: OC_PROFILES (tests) → profiles.toml next to ./oc → ~/.config/oc2."""
     if os.environ.get("OC_PROFILES"):
         return Path(os.environ["OC_PROFILES"])
     local = Path(__file__).resolve().parent / "profiles.toml"
     if local.is_file():
         return local
-    user = Path("~/.config/oc/profiles.toml").expanduser()
+    user = Path("~/.config/oc2/profiles.toml").expanduser()
     if user.is_file():
         return user
     die(
         "profiles not found: put profiles.toml next to ./oc "
-        "or into ~/.config/oc/profiles.toml (a template is in the repo: "
+        "or into ~/.config/oc2/profiles.toml (a template is in the repo: "
         "profiles.toml.example)"
     )
 
@@ -329,10 +336,13 @@ def collect_binds(project_arg, mounts, cwd):
 
 
 def scan_args(argv):
-    """(project, mount specs, state, drop, drop_container, list_projects, tail).
+    """(project, mount specs, state, drop, drop_container, list_projects,
+    stop, stop_all, tail).
 
     Own flags are scanned while the tokens match ours; the first foreign token
-    starts the "tail", which goes to opencode as a whole.
+    starts the "tail", which goes to opencode as a whole. `stop` switches to
+    the stop subcommand (no tail: "stop" and own flags only); `--all` is
+    recognized only after `stop`.
     """
     project = None
     mounts = []
@@ -340,6 +350,8 @@ def scan_args(argv):
     drop = False
     drop_container = False
     list_projects = False
+    stop = False
+    stop_all = False
     child = []
     i = 0
     n = len(argv)
@@ -385,11 +397,25 @@ def scan_args(argv):
             drop_container = True
         elif tok == "--project-list":
             list_projects = True
+        elif tok == "stop":
+            stop = True
+        elif tok == "--all" and stop:
+            stop_all = True
         else:
             child = argv[i:]
             break
         i += 1
-    return project, mounts, state, drop, drop_container, list_projects, child
+    return (
+        project,
+        mounts,
+        state,
+        drop,
+        drop_container,
+        list_projects,
+        stop,
+        stop_all,
+        child,
+    )
 
 
 def version_key(tag):
@@ -574,12 +600,107 @@ def drop_state(state, data, wipe_state=True):
         print(f"oc: >> state already gone: {data}")
 
 
+def running_containers():
+    """Running containers as [(name, image)]."""
+    r = podman_call(["podman", "ps", "--format", "{{.Names}}\t{{.Image}}"], "podman ps")
+    out = []
+    for line in r.stdout.splitlines():
+        n, _, img = line.partition("\t")
+        n = n.strip()
+        if n:
+            out.append((n, img.strip()))
+    return out
+
+
+def podman_call(cmd, what):
+    """run_podman + a readable message when podman itself is missing."""
+    try:
+        return run_podman(cmd, what)
+    except FileNotFoundError:
+        die(f"podman not found — cannot run {what}")
+
+
+def stop_containers(names, dry):
+    """podman stop -t 10 for the given names (one call, like make stop)."""
+    cmd = ["podman", "stop", "-t", STOP_TIMEOUT, *names]
+    if dry:
+        print(shlex.join(cmd))
+        return
+    podman_call(cmd, "podman stop")
+    print(f"oc: >> stopped: {', '.join(sorted(names))}")
+
+
+def stop_all_opencode(dry):
+    """stop --all: every running container with an opencode image (make stop)."""
+    if dry:
+        try:
+            matches = sorted(n for n, img in running_containers() if "opencode" in img)
+        except SystemExit:
+            # no podman at hand: a placeholder plan instead of the real names
+            print(
+                "oc: >> dry-run: podman is not available — generic plan",
+                file=sys.stderr,
+            )
+            matches = ["<running containers with an opencode image>"]
+    else:
+        matches = sorted(n for n, img in running_containers() if "opencode" in img)
+    if not matches:
+        print("oc: >> no running opencode containers")
+        return
+    print(f"oc: >> stopping opencode containers: {', '.join(matches)}")
+    stop_containers(matches, dry)
+
+
+def stop_current(state, project, dry):
+    """stop: the running containers of the resolved project or state profile.
+
+    project — the container oc2-<state>-<project>; without a project all the
+    state containers (oc2-<state>-*): --project names one exactly (explicit
+    or via cwd), --state stops the whole state profile.
+    """
+    target = container_name(state, project) if project else None
+    prefix = container_prefix(state)
+    if dry:
+        # no podman calls: the name is predictable for the target project;
+        # for a bare --state the glob covers all project containers
+        stop_containers([target or f"{prefix}*"], dry)
+        return
+    if project:
+        hive = sorted(n for n, _ in running_containers() if n == target)
+    else:
+        hive = sorted(n for n, _ in running_containers() if n.startswith(prefix))
+    if not hive:
+        print("oc: >> no running opencode containers")
+        return
+    print(f"oc: >> stopping: {', '.join(hive)}")
+    stop_containers(hive, dry)
+
+
 def main():
-    project_arg, mounts, state_arg, drop, drop_container, list_projects, child = (
-        scan_args(sys.argv[1:])
-    )
+    (
+        project_arg,
+        mounts,
+        state_arg,
+        drop,
+        drop_container,
+        list_projects,
+        stop,
+        stop_all,
+        child,
+    ) = scan_args(sys.argv[1:])
     dry = os.environ.get("OC_DRY_RUN") == "1"
     cwd = Path(os.environ.get("OC_WORKSPACE") or os.getcwd()).resolve()
+
+    if stop and child:
+        die(
+            "stop: extra arguments are not accepted "
+            "(own flags precede: --project/--state)"
+        )
+    if stop and stop_all:
+        # make stop works anywhere: profiles are not needed
+        stop_all_opencode(dry)
+        return
+
     binds, warns, state_hint, chosen = collect_binds(project_arg, mounts, cwd)
 
     for w in warns:
@@ -595,6 +716,15 @@ def main():
             )
         data = state_dir(state, migrate=False)
         drop_state(state, data, wipe_state=not drop_container)
+        return
+
+    if stop:
+        if not chosen and not state_arg:
+            die(
+                "stop: resolve a target first: run from a project directory, "
+                "or pass --project <name> / --state <name>"
+            )
+        stop_current(state, chosen, dry)
         return
 
     # dry-run and --project-list are previews: no migration, no directories

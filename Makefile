@@ -30,7 +30,7 @@ help:
 	@echo "  make cmd CMD='...args...'       run one opencode command and exit"
 	@echo "  make shell                      bash inside the container"
 	@echo "  make auth                       OpenCode Console login (browser on the host)"
-	@echo "  make stop                       stop all running opencode containers"
+	@echo "  make stop                       stop all running opencode containers (same as ./oc stop --all; ./oc stop - the current project only)"
 	@echo "  make clean                      full state reset: delete $(DATA)"
 	@echo "  make distclean                  delete EVERYTHING: state + $(BUILD_DIR) + all opencode images"
 

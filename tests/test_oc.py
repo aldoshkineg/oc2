@@ -7,6 +7,7 @@ Run:  make test      (or: python3 -m unittest discover -s tests)
 
 import importlib.machinery
 import importlib.util
+import io
 import os
 import shutil
 import subprocess
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -68,6 +70,19 @@ class Base(unittest.TestCase):
         os.environ.pop("OC_IMAGE", None)
         os.environ.pop("OC_PROFILES", None)
         os.environ.pop("OC_DATA", None)
+        # oc forwards proxy vars into the container (env_args()); clear them so
+        # e2e command comparisons don't depend on the host environment.
+        for v in (
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "https_proxy",
+            "http_proxy",
+            "all_proxy",
+            "no_proxy",
+        ):
+            os.environ.pop(v, None)
         self.addCleanup(self.cleanup)
 
     def cleanup(self):
@@ -189,7 +204,7 @@ class PickImage(Base):
 
 class ScanArgs(Base):
     def test_flags_and_tail(self):
-        p, m, st, _, _, lp, child = oc.scan_args(
+        p, m, st, _, _, lp, *rest = oc.scan_args(
             [
                 "--project",
                 "d",
@@ -204,6 +219,9 @@ class ScanArgs(Base):
                 "--unknown-opencode-flag",
             ]
         )
+        stop, stop_all, child = rest
+        self.assertFalse(stop)
+        self.assertFalse(stop_all)
         self.assertEqual(p, "d")
         self.assertEqual(m, ["/a"])
         self.assertEqual(st, "or2")
@@ -214,11 +232,14 @@ class ScanArgs(Base):
         )
 
     def test_dash_dash(self):
-        _, _, _, _, _, _, child = oc.scan_args(["--project", "d", "--", "--list"])
+        _, _, _, _, _, _, *rest = oc.scan_args(["--project", "d", "--", "--list"])
+        stop, stop_all, child = rest
+        self.assertFalse(stop)
+        self.assertFalse(stop_all)
         self.assertEqual(child, ["--list"])
 
     def test_drop_flag(self):
-        project, _, _, drop, _, list_projects, _ = oc.scan_args(["--drop"])
+        project, _, _, drop, _, list_projects, *_ = oc.scan_args(["--drop"])
         self.assertTrue(drop)
         self.assertFalse(list_projects)
 
@@ -228,8 +249,29 @@ class ScanArgs(Base):
         self.assertIn("oc:", str(cm.exception))
 
     def test_project_equality_form(self):
-        p, _, _, _, _, _, _ = oc.scan_args(["--project=hello"])
+        p, *_ = oc.scan_args(["--project=hello"])
         self.assertEqual(p, "hello")
+
+    def test_stop_subcommand(self):
+        _, _, st, _, _, _, stop, stop_all, child = oc.scan_args(
+            ["--state", "or2", "stop", "--all"]
+        )
+        self.assertTrue(stop)
+        self.assertTrue(stop_all)
+        self.assertEqual(st, "or2")
+        self.assertEqual(child, [])
+
+    def test_stop_all_after_stop_only(self):
+        # --all before stop is a foreign token (an opencode argument)
+        _, _, _, _, _, _, stop, stop_all, child = oc.scan_args(["--all", "stop"])
+        self.assertFalse(stop)
+        self.assertFalse(stop_all)
+        self.assertEqual(child, ["--all", "stop"])
+        # after stop it is ours
+        _, _, _, _, _, _, stop, stop_all, child = oc.scan_args(["stop", "--all"])
+        self.assertTrue(stop)
+        self.assertTrue(stop_all)
+        self.assertEqual(child, [])
 
 
 class CollectBinds(Base):
@@ -276,9 +318,9 @@ class CollectBinds(Base):
         self.assertEqual(chosen, "daynews")
 
     def test_user_config_fallback(self):
-        # no profiles.toml next to ./oc → the personal ~/.config/oc one is used
-        (self.home / ".config/oc").mkdir(parents=True)
-        (self.home / ".config/oc/profiles.toml").write_text(
+        # no profiles.toml next to ./oc → the personal ~/.config/oc2 one is used
+        (self.home / ".config/oc2").mkdir(parents=True)
+        (self.home / ".config/oc2/profiles.toml").write_text(
             DAYNEWS_TOML.format(home=self.home)
         )
         proj = self.daynews_fixture()
@@ -594,6 +636,187 @@ class E2E(Base):
             with self.assertRaises(SystemExit) as cm:
                 oc.podman_present(["podman", "ps"])
         self.assertIn("podman failed", str(cm.exception))
+
+
+class StopUnit(Base):
+    """stop: unit tests, no real podman (podman calls are stubbed)."""
+
+    def run_capture(self, fn, *args, **kwargs):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            fn(*args, **kwargs)
+        return buf.getvalue()
+
+    def ps_output(self, rows):
+        out = "".join(f"{n}\t{i}\n" for n, i in rows)
+        return subprocess.CompletedProcess([], 0, out, "")
+
+    def stop_calls(self, records):
+        # podman_call → CompletedProcess([], 0, "", ""): empty stdout, rc 0
+        return lambda cmd, what: (
+            records.append(cmd) or subprocess.CompletedProcess([], 0, "", "")
+        )
+
+    def test_running_containers_parses(self):
+        with mock.patch.object(
+            oc.subprocess,
+            "run",
+            return_value=self.ps_output(
+                [("oc2-oc-daynews", "localhost/opencode:2.1"), ("app", "alpine:3")]
+            ),
+        ):
+            got = oc.running_containers()
+        self.assertEqual(
+            got,
+            [("oc2-oc-daynews", "localhost/opencode:2.1"), ("app", "alpine:3")],
+        )
+
+    def test_podman_missing_is_an_error(self):
+        with mock.patch.object(oc.subprocess, "run", side_effect=FileNotFoundError()):
+            with self.assertRaises(SystemExit) as cm:
+                oc.running_containers()
+        self.assertIn("podman not found", str(cm.exception))
+
+    def test_stop_all_filters_by_image(self):
+        calls = []
+        run = mock.patch.object(
+            oc,
+            "running_containers",
+            return_value=[
+                ("oc2-oc-daynews", "localhost/opencode:2.1"),
+                ("app", "alpine:3"),
+            ],
+        )
+        pod = mock.patch.object(oc, "podman_call", self.stop_calls(calls))
+        with run, pod:
+            out = self.run_capture(oc.stop_all_opencode, False)
+        self.assertEqual(calls, [["podman", "stop", "-t", "10", "oc2-oc-daynews"]])
+        self.assertIn("stopping opencode containers: oc2-oc-daynews", out)
+        self.assertIn("stopped: oc2-oc-daynews", out)
+
+    def test_stop_all_nothing_running(self):
+        with mock.patch.object(oc, "running_containers", return_value=[]):
+            out = self.run_capture(oc.stop_all_opencode, True)
+        self.assertIn("no running opencode containers", out)
+        self.assertNotIn("podman stop", out)
+
+    def test_stop_all_dry_without_podman(self):
+        # no podman in dry-run: a placeholder plan, not an error
+        with mock.patch.object(
+            oc, "running_containers", side_effect=SystemExit("oc: podman not found")
+        ):
+            out = self.run_capture(oc.stop_all_opencode, True)
+        self.assertIn("podman stop -t 10", out)
+        self.assertIn("<running containers with an opencode image>", out)
+
+    def test_stop_current_project_exact_name(self):
+        # only the project container: names that start the same must not match
+        calls = []
+        run = mock.patch.object(
+            oc,
+            "running_containers",
+            return_value=[
+                ("oc2-oc-daynews", "localhost/opencode:2.1"),
+                ("oc2-oc-daynews2", "localhost/opencode:2.1"),
+            ],
+        )
+        pod = mock.patch.object(oc, "podman_call", self.stop_calls(calls))
+        with run, pod:
+            out = self.run_capture(oc.stop_current, "oc", "daynews", False)
+        self.assertEqual(calls, [["podman", "stop", "-t", "10", "oc2-oc-daynews"]])
+        self.assertIn("stopping: oc2-oc-daynews", out)
+
+    def test_stop_current_state_collects_all_projects(self):
+        calls = []
+        run = mock.patch.object(
+            oc,
+            "running_containers",
+            return_value=[
+                ("oc2-oc-daynews", "localhost/opencode:2.1"),
+                ("oc2-oc-hobby", "localhost/opencode:2.1"),
+                ("oc2-or2-elsewhere", "localhost/opencode:2.1"),
+            ],
+        )
+        pod = mock.patch.object(oc, "podman_call", self.stop_calls(calls))
+        with run, pod:
+            out = self.run_capture(oc.stop_current, "oc", None, False)
+        self.assertEqual(
+            calls, [["podman", "stop", "-t", "10", "oc2-oc-daynews", "oc2-oc-hobby"]]
+        )
+        self.assertIn("stopping: oc2-oc-daynews, oc2-oc-hobby", out)
+
+    def test_stop_current_nothing_running(self):
+        with mock.patch.object(oc, "running_containers", return_value=[]):
+            out = self.run_capture(oc.stop_current, "oc", None, False)
+        self.assertIn("no running opencode containers", out)
+        self.assertNotIn("podman stop", out)
+
+    def test_stop_current_dry_is_podman_free(self):
+        with mock.patch.object(
+            oc.subprocess, "run", side_effect=AssertionError("no podman in dry-run")
+        ):
+            out = self.run_capture(oc.stop_current, "oc", None, True)
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                oc.stop_current("oc", "daynews", True)
+            out += buf2.getvalue()
+        self.assertIn("podman stop -t 10 'oc2-oc-*'", out)
+        self.assertIn("podman stop -t 10 oc2-oc-daynews", out)
+
+
+class StopE2E(Base):
+    """stop: subprocess e2e on OC_DRY_RUN (podman is not touched for stop)."""
+
+    def test_stop_current_project(self):
+        proj = self.daynews_fixture()
+        self.set_profiles(DAYNEWS_TOML)
+        r = self.oc_run(["stop"], cwd=proj)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("podman stop -t 10 oc2-oc2-daynews", r.stdout)
+
+    def test_stop_state_glob_without_project(self):
+        # only --state: the whole state profile (all project containers)
+        self.daynews_fixture()
+        self.set_profiles(DAYNEWS_TOML)
+        r = self.oc_run(["stop", "--state", "or2"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("podman stop -t 10 'oc2-or2-*'", r.stdout)
+
+    def test_stop_project_flag_from_anywhere(self):
+        self.set_profiles(DAYNEWS_TOML)
+        r = self.oc_run(["stop", "--project", "daynews"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("podman stop -t 10 oc2-oc2-daynews", r.stdout)
+
+    def test_stop_requires_target(self):
+        self.set_profiles(DAYNEWS_TOML)
+        r = self.oc_run(["stop"])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("stop: resolve a target", r.stderr)
+
+    def test_stop_rejects_extra_arguments(self):
+        self.daynews_fixture()
+        self.set_profiles(DAYNEWS_TOML)
+        r = self.oc_run(["stop", "hi"], cwd=self.home.joinpath("src/daynews"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("extra arguments", r.stderr)
+
+    def test_stop_all_dry_without_podman(self):
+        r = self.oc_run(["stop", "--all"], env={"PATH": "/nonexistent"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("podman stop -t 10", r.stdout)
+        self.assertIn("<running containers with an opencode image>", r.stdout)
+        self.assertIn("dry-run: podman is not available", r.stderr)
+
+    def test_stop_all_ignores_profiles(self):
+        # no usable profiles file (the file does not exist): --all works anywhere
+        self.daynews_fixture()
+        r = self.oc_run(
+            ["stop", "--all"],
+            env={"PATH": "/nonexistent", "OC_PROFILES": str(self.tmp / "nope.toml")},
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("podman stop -t 10", r.stdout)
 
 
 if __name__ == "__main__":

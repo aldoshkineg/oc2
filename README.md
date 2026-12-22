@@ -16,7 +16,7 @@ no root); plain docker works as well.
 ```
 oc2/
 ├── oc              launcher: ./oc [--project P] [--state N] [--mount SRC[:DST]] [args] — python3
-├── profiles.toml.example   projects: state profile + paths for auto-detection + mounts (template; the config itself lives next to ./oc or in ~/.config/oc/profiles.toml)
+├── profiles.toml.example   projects: state profile + paths for auto-detection + mounts (template; the config itself lives next to ./oc or in ~/.config/oc2/profiles.toml)
 ├── pyproject.toml  uv project: dev dependencies (uv sync / uv run)
 ├── Makefile        all actions: make help (incl. make test / make lint)
 ├── Dockerfile      image build (opencode + bare mise)
@@ -25,7 +25,7 @@ oc2/
 ├── .pre-commit-config.yaml  hooks: make checks (same as CI)
 ├── .github/workflows        CI: pre-commit + tests (via uv)
 ├── AGENTS.md       guidance for AI agents
-├── tests/test_oc.py  35 tests: unit + e2e (podman is not required)
+├── tests/test_oc.py  69 tests: unit + e2e (podman is not required)
 ├── LICENSE         MIT
 └── TODO.md         mount-improvement progress
 ```
@@ -44,8 +44,12 @@ projects — a venv inside `/workspace` (mounted from the host, survives
 ./oc run -m opencode/glm-5.3-flash-free "hi"    # one-shot command
 ./oc auth login                                 # login (browser on host)
 ./oc --state or2                                # TUI with profiles/or2 state
+./oc stop                                       # stop the current project's
+                                                # persistent container (--state
+                                                # name: the whole state profile)
+./oc stop --all                                 # stop all opencode containers
 make shell                                      # bash inside the container
-make stop                                       # stop all opencode containers
+make stop                                       # the same as ./oc stop --all
 ```
 
 The directory `./oc` was launched from is mounted as `/workspace`; state is
@@ -61,7 +65,7 @@ in the root — even if the old directories reappear on disk nothing moves
 
 A workspace = state profile + a set of mounts, described by one section in
 `profiles.toml` (oc's only config): looked up next to `./oc` first, then in
-`~/.config/oc/profiles.toml` — the personal one, never committed. The repo
+`~/.config/oc2/profiles.toml` — the personal one, never committed. The repo
 kept a sanitized template — `profiles.toml.example`. Own flags go
 **before the opencode arguments** (after the first foreign token everything
 is passed to opencode):
@@ -101,7 +105,7 @@ mount = [                        # missing on disk → warning, not an error
 ]
 ```
 
-One config — next to `./oc` or `~/.config/oc/profiles.toml`. For tests it can
+One config — next to `./oc` or `~/.config/oc2/profiles.toml`. For tests it can
 be overridden: `OC_PROFILES=/path`.
 
 Host paths are mirrored into the XDG layout of the container:
@@ -141,6 +145,10 @@ warning and is baked nowhere: create such paths before the first run.
 ./oc                                             # enters the container (or
                                                  # creates it on first run)
 ./oc --project daynews                           # same, resolved manually
+./oc stop                                        # stop the container
+                                                 # oc2-<state>-<project>
+                                                 # (keep the state; back with
+                                                 # the next ./oc)
 ./oc --drop-container                            # remove the container(s)
                                                  # oc2-<state>-*, keep the
                                                  # state (login, sessions)
@@ -148,8 +156,9 @@ warning and is baked nowhere: create such paths before the first run.
                                                  # state profile altogether
 ```
 
-Both drop flags resolve the target the same way (cwd project, `--project`,
-`--state`) and refuse to run without one. `OC_DRY_RUN=1` prints the whole
+Both drop flags resolve the target the same way (`stop` too: cwd project,
+`--project`; with `--state` alone all the state containers) and refuse to run
+without one. `OC_DRY_RUN=1` prints the whole
 chain (`create → start → exec` or the removal commands) without running them:
 no state directory, no migration, and the image is only looked up when
 possible (otherwise `<auto>` is printed).
